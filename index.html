@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LLM Agent — Minimal Browser POC</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    body{background:#0b1020;color:#e8ecf3}
+    .navbar,.card{background:#111736;border-color:#1e2647}
+    .form-control, .form-select, .btn{border-radius:1rem}
+    .msg{white-space:pre-wrap}
+    .msg.assistant{background:#0e1430}
+    .msg.user{background:#142038}
+    .msg.tool{background:#1b2642;font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;}
+    .monospace{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}
+    .smallcaps{font-variant: all-small-caps; letter-spacing: .08em}
+    .cursor{display:inline-block;width:.6ch;background:#7aa2f7;animation:blink 1.2s steps(1,end) infinite}
+    @keyframes blink{50%{opacity:0}}
+  </style>
+</head>
+<body>
+<nav class="navbar navbar-expand-lg navbar-dark border-bottom mb-3">
+  <div class="container-fluid">
+    <span class="navbar-brand">🧪 LLM Agent (POC)</span>
+    <div class="ms-auto d-flex gap-2">
+      <button id="btn-config" class="btn btn-sm btn-outline-light">Configure Model</button>
+      <button id="btn-tools" class="btn btn-sm btn-outline-info">Tool Settings</button>
+      <button id="btn-clear" class="btn btn-sm btn-outline-danger">New Chat</button>
+    </div>
+  </div>
+</nav>
+
+<div class="container" style="max-width: 980px">
+  <div id="alerts" class="mb-3"></div>
+
+  <div id="modelBadge" class="mb-3 d-none">
+    <span class="badge text-bg-primary">Model: <span id="modelName"></span></span>
+    <span class="badge text-bg-secondary">Base: <span id="baseUrlTxt"></span></span>
+    <span class="badge text-bg-dark">Provider: <span id="providerTxt"></span></span>
+  </div>
+
+  <div class="card border rounded-4 shadow-sm mb-3">
+    <div class="card-body" id="chat">
+      <!-- Messages render here -->
+    </div>
+  </div>
+
+  <div class="input-group mb-4">
+    <textarea id="prompt" class="form-control" rows="3" placeholder="Say hi, or ask the agent to use tools. e.g. ‘Search for latest IBM news and summarize.’"></textarea>
+    <button id="send" class="btn btn-primary">Send</button>
+  </div>
+
+  <details class="mb-5">
+    <summary class="small text-secondary">What can this do?</summary>
+    <ul class="small text-secondary mt-2">
+      <li>OpenAI-style <span class="monospace">tool</span> calling loop</li>
+      <li>Google Search (Custom Search JSON API) for snippets</li>
+      <li>AI Pipe proxy for arbitrary HTTP fetches and model access without a backend</li>
+      <li>Sandboxed JavaScript execution via Web Worker</li>
+    </ul>
+  </details>
+</div>
+
+<!-- Tool settings modal -->
+<div class="modal fade" id="toolsModal" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content bg-dark text-light rounded-4">
+      <div class="modal-header border-secondary">
+        <h5 class="modal-title">Tool Settings</h5>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <label class="form-label">Google Search API key</label>
+          <input id="ggKey" class="form-control" placeholder="AIza... (from Google Cloud)">
+        </div>
+        <div class="mb-3">
+          <label class="form-label">Google Custom Search CX</label>
+          <input id="ggCx" class="form-control" placeholder="cx id (programmable search engine)">
+          <div class="form-text">Used by the <span class="monospace">search_google</span> tool (via AI Pipe CORS proxy).</div>
+        </div>
+        <div class="form-check form-switch mb-3">
+          <input class="form-check-input" type="checkbox" role="switch" id="useProxy" checked>
+          <label class="form-check-label" for="useProxy">Route Google API via AI Pipe proxy (avoids CORS)</label>
+        </div>
+      </div>
+      <div class="modal-footer border-secondary">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+        <button id="saveTools" class="btn btn-primary" data-bs-dismiss="modal">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script type="module">
+  // === Imports (CDNs) ===
+  import { openaiConfig } from "https://cdn.jsdelivr.net/npm/bootstrap-llm-provider@1.3.1";
+  import { getProfile } from "https://aipipe.org/aipipe.js";
+
+  // === State ===
+  let cfg = { baseUrl: "", apiKey: "", model: "", models: [] };
+  let messages = [];
+  let loading = false;
+  let aiPipe = { token: null, email: null };
+
+  // Persist tool settings
+  const TOOL_KEY = "agent.tools";
+  function loadToolCfg(){
+    const d = JSON.parse(localStorage.getItem(TOOL_KEY) || '{}');
+    ggKey.value = d.ggKey || "";
+    ggCx.value = d.ggCx || "";
+    useProxy.checked = d.useProxy !== false; // default true
+  }
+  function saveToolCfg(){
+    const d = { ggKey: ggKey.value.trim(), ggCx: ggCx.value.trim(), useProxy: useProxy.checked };
+    localStorage.setItem(TOOL_KEY, JSON.stringify(d));
+    toast(`Saved tool settings`,'success');
+  }
+
+  // Bootstrap bits
+  const toolsModal = new bootstrap.Modal(document.getElementById('toolsModal'));
+  btn-tools.onclick = () => { loadToolCfg(); toolsModal.show(); };
+  saveTools.onclick = saveToolCfg;
+
+  // Alerts / Toasts
+  function toast(html, type='info'){ 
+    const id = 'a'+Math.random().toString(36).slice(2);
+    alerts.insertAdjacentHTML('beforeend',`<div id="${id}" class="alert alert-${type} alert-dismissible fade show" role="alert">${html}<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>`);
+    setTimeout(()=>{ const el=document.getElementById(id); if(el) bootstrap.Alert.getOrCreateInstance(el).close(); }, 6000);
+  }
+
+  // Render helpers
+  function renderMsg(role, content){
+    const who = role==='user'? 'You' : role==='assistant'? 'Agent' : 'Tool';
+    const cls = role==='user'? 'user' : role==='assistant'? 'assistant' : 'tool';
+    const el = document.createElement('div');
+    el.className = `msg ${cls} rounded-4 p-3 mb-2`;
+    el.innerHTML = `<div class="smallcaps text-secondary mb-1">${who}</div><div class="msg-body">${escapeHtml(content)}</div>`;
+    chat.appendChild(el);
+    chat.scrollTop = chat.scrollHeight;
+    return el.querySelector('.msg-body');
+  }
+  function escapeHtml(s){
+    return (s??'').replace(/[&<>]/g, c => ({'&':'&','<':'&lt;','>':'&gt;'}[c]));
+  }
+
+  // Configure Model
+  async function configureModel(force=false){
+    try{
+      const help = `
+        <div class='alert alert-info'>
+          Tip: You can use <strong>AI Pipe</strong> to call OpenAI/OpenRouter from the browser.<br>
+          Pick <span class='monospace'>https://aipipe.org/openai/v1</span> or <span class='monospace'>https://aipipe.org/openrouter/v1</span> and leave API key empty — we'll fetch your token automatically after you login.
+        </div>`;
+
+      const { baseUrl, apiKey, models } = await openaiConfig({
+        baseUrls: [
+          { url: 'https://aipipe.org/openai/v1', name: 'AI Pipe → OpenAI' },
+          { url: 'https://aipipe.org/openrouter/v1', name: 'AI Pipe → OpenRouter' },
+          { url: 'https://api.openai.com/v1', name: 'OpenAI (direct)' },
+          { url: 'https://openrouter.ai/api/v1', name: 'OpenRouter (direct)' },
+        ],
+        help,
+        show: force
+      });
+
+      cfg.baseUrl = baseUrl;
+      cfg.apiKey = apiKey; // may be empty for AI Pipe
+      cfg.models = models || [];
+      cfg.model = pickDefaultModel(cfg.models);
+
+      if((baseUrl.startsWith('https://aipipe.org/')) && !cfg.apiKey){
+        const prof = getProfile();
+        aiPipe = { token: prof.token || null, email: prof.email || null };
+        if(!aiPipe.token){
+          window.location = `https://aipipe.org/login?redirect=${encodeURIComponent(window.location.href)}`;
+          return;
+        }
+        cfg.apiKey = aiPipe.token;
+      }
+
+      document.getElementById('modelBadge').classList.remove('d-none');
+      modelName.textContent = cfg.model || '(pick a model)';
+      baseUrlTxt.textContent = new URL(cfg.baseUrl).hostname;
+      providerTxt.textContent = cfg.baseUrl.includes('openrouter')? 'OpenRouter' : cfg.baseUrl.includes('openai')? 'OpenAI' : 'Custom';
+
+      toast(`Configured provider. Found <b>${cfg.models.length}</b> models. Using <b>${cfg.model}</b>.`,'success');
+    }catch(err){
+      toast(`Provider config failed: <span class='monospace'>${escapeHtml(String(err))}</span>`, 'danger');
+      console.error(err);
+    }
+  }
+
+  function pickDefaultModel(list){
+    const prefs = ['gpt-4o-mini','gpt-4.1-mini','gpt-4.1-nano','gpt-4o','o3-mini','o4-mini','llama','mixtral','gemini'];
+    const id = (list||[]).map(m=> (m.id||m.name||m).toLowerCase());
+    for(const p of prefs){ const i = id.findIndex(x=>x.includes(p)); if(i>=0) return list[i].id||list[i].name||list[i]; }
+    return (list[0] && (list[0].id||list[0].name||list[0])) || '';
+  }
+
+  btn-config.onclick = () => configureModel(true);
+  btn-clear.onclick = () => { messages = []; chat.innerHTML=''; toast('Started a fresh chat','secondary') };
+  send.onclick = async () => {
+    if(loading) return;
+    const text = prompt.value.trim();
+    if(!text) return;
+    prompt.value = '';
+    messages.push({ role: 'user', content: text });
+    renderMsg('user', text);
+    await agentLoop();
+  };
+
+  const SYS_PROMPT = `You are a helpful agent that can call tools to achieve user goals. Use tools when they help.
+When you call a tool, keep your assistant text concise, then wait for tool results before continuing.
+Tools available:
+- search_google(query: string): Return web search snippets (title, link, snippet).
+- aipipe_proxy(url: string, method?: string, headers?: object, body?: string): Fetch any HTTP(S) URL (CORS via AI Pipe proxy). Return JSON or text.
+- exec_js(code: string, timeout_ms?: number): Run JavaScript in a sandboxed worker and return {logs: string[], result:any}.
+`;
+
+  function toolSpec(){
+    return [
+      { type: 'function', function: { name: 'search_google', description: 'Search the web and return snippet results (title, link, snippet). Uses Google CSE.', parameters: { type:'object', properties:{ query:{type:'string'} }, required:['query'] } } },
+      { type: 'function', function: { name: 'aipipe_proxy', description: 'Fetch any URL via AI Pipe proxy. Useful to call JSON APIs or bypass CORS.', parameters: { type:'object', properties:{ url:{type:'string'}, method:{type:'string'}, headers:{type:'object'}, body:{type:'string'} }, required:['url'] } } },
+      { type: 'function', function: { name: 'exec_js', description: 'Run JavaScript code in a sandboxed worker and return logs and result.', parameters: { type:'object', properties:{ code:{type:'string'}, timeout_ms:{type:'integer'} }, required:['code'] } } }
+    ];
+  }
+
+  async function agentLoop(){
+    try{
+      if(!cfg.baseUrl){ await configureModel(true); if(!cfg.baseUrl) return; }
+      loading = true;
+
+      if(messages.length===0 || messages[0].role!== 'system'){
+        messages.unshift({ role: 'system', content: SYS_PROMPT });
+      }
+
+      while(true){
+        const assistantEl = renderMsg('assistant', '');
+        const reply = await chatCompletion(messages, toolSpec());
+
+        const { content, tool_calls } = reply;
+        if(content){ assistantEl.textContent = content; }
+
+        if(tool_calls && tool_calls.length){
+          const results = await Promise.all(tool_calls.map(runToolCall));
+          for(const r of results){ messages.push(r); }
+          continue;
+        }else{
+          break;
+        }
+      }
+    }catch(err){
+      console.error(err);
+      toast(`Error: <span class='monospace'>${escapeHtml(String(err))}</span>`, 'danger');
+    }finally{
+      loading = false;
+    }
+  }
+
+  async function chatCompletion(msgs, tools){
+    const url = cfg.baseUrl.replace(/\/$/, '') + '/chat/completions';
+    const body = { model: cfg.model, messages: msgs, tools, tool_choice: 'auto' };
+    const res = await fetch(url, { method:'POST', headers: { 'Content-Type':'application/json', 'Authorization': `Bearer ${cfg.apiKey}` }, body: JSON.stringify(body) });
+    if(!res.ok){ throw new Error(`LLM HTTP ${res.status}: ${await res.text()}`); }
+    const data = await res.json();
+    const choice = data.choices?.[0]?.message || {};
+    return { content: choice.content || '', tool_calls: choice.tool_calls || [] };
+  }
+
+  async function runToolCall(tc){
+    const name = tc.function?.name || tc.name;
+    const args = safeJson(tc.function?.arguments || tc.arguments || '{}');
+    if(name==='search_google'){
+      const r = await toolSearchGoogle(args.query||'');
+      const text = JSON.stringify(r, null, 2);
+      renderMsg('tool', `search_google →\n${escapeHtml(text)}`);
+      return { role:'tool', tool_call_id: tc.id, content: text };
+    }
+    if(name==='aipipe_proxy'){
+      const r = await toolAIPipeProxy(args);
+      const text = typeof r === 'string' ? r : JSON.stringify(r, null, 2);
+      renderMsg('tool', `aipipe_proxy →\n${escapeHtml(text)}`);
+      return { role:'tool', tool_call_id: tc.id, content: text };
+    }
+    if(name==='exec_js'){
+      const r = await toolExecJs(args.code||'', args.timeout_ms||1500);
+      const text = JSON.stringify(r, null, 2);
+      renderMsg('tool', `exec_js →\n${escapeHtml(text)}`);
+      return { role:'tool', tool_call_id: tc.id, content: text };
+    }
+    const msg = `Unknown tool: ${name}`;
+    renderMsg('tool', msg);
+    return { role:'tool', tool_call_id: tc.id, content: msg };
+  }
+
+  function safeJson(s){ try{ return JSON.parse(s); }catch{ return {}; } }
+
+  // === Tool impls ===
+  async function toolSearchGoogle(query){
+    const { ggKey, ggCx, useProxy } = JSON.parse(localStorage.getItem(TOOL_KEY)||'{}');
+    if(!ggKey || !ggCx){
+      return { error: 'Google API key (ggKey) and CX (ggCx) not set. Click “Tool Settings”.', items: [] };
+    }
+    const base = 'https://www.googleapis.com/customsearch/v1';
+    const params = new URLSearchParams({ key: ggKey, cx: ggCx, q: query });
+    const full = `${base}?${params.toString()}`;
+    const url = (useProxy!==false) ? `https://aipipe.org/proxy/${encodeURIComponent(full)}` : full;
+    const res = await fetch(url);
+    if(!res.ok){ return { error: `Google CSE HTTP ${res.status}: ${await res.text()}` }; }
+    const data = await res.json();
+    const items = (data.items||[]).slice(0,5).map(x=> ({ title:x.title, link:x.link, snippet:x.snippet }));
+    return { query, items };
+  }
+
+  async function toolAIPipeProxy({ url, method='GET', headers={}, body=null }){
+    if(!/^https?:\/\//i.test(url)) return { error: 'URL must start with http or https' };
+    const proxyUrl = `https://aipipe.org/proxy/${encodeURIComponent(url)}`;
+    const res = await fetch(proxyUrl, { method, headers, body });
+    const text = await res.text();
+    try{ return JSON.parse(text); }catch{ return text; }
+  }
+
+  async function toolExecJs(code, timeoutMs=1500){
+    return new Promise((resolve) => {
+      const blob = new Blob([`
+        const logs = [];
+        function capture(...a){ logs.push(a.map(x=> typeof x==='object'? JSON.stringify(x): String(x)).join(' ')); }
+        self.console = { log: capture, error: capture, warn: capture };
+        self.onmessage = async (e)=>{
+          try{
+            let result = await (async()=>{ ${code}\n })();
+            self.postMessage({ ok:true, logs, result });
+          }catch(err){ self.postMessage({ ok:false, logs, error: String(err) }); }
+        };
+      `], { type: 'text/javascript' });
+      const worker = new Worker(URL.createObjectURL(blob));
+      const timer = setTimeout(()=>{ try{ worker.terminate(); }catch{} resolve({ ok:false, logs:[], error:`Timeout after ${timeoutMs}ms`}); }, timeoutMs);
+      worker.onmessage = (e)=>{ clearTimeout(timer); try{ worker.terminate(); }catch{} resolve(e.data); };
+      worker.postMessage({});
+    });
+  }
+
+  // Auto-config on load (non-blocking)
+  configureModel(false);
+</script>
+</body>
+</html>
